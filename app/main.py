@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -22,6 +22,8 @@ from .models import (
     SheetLine,
     ShimSheet,
     ShimType,
+    StockCount,
+    StockCountEvent,
     TighteningRecord,
     utcnow,
 )
@@ -39,6 +41,10 @@ from .schemas import (
     ShimTypeOut,
     ShimTypeUpdate,
     StackPieceOut,
+    StockCountCreate,
+    StockCountOut,
+    StockCountRoundSubmit,
+    StockCountSummaryOut,
     TighteningRecordOut,
     TighteningUpdate,
 )
@@ -64,8 +70,11 @@ app = FastAPI(
         "4. 开配垫单（`POST /sheets`）——每脚最多两片，垫后同高，"
         "各厚度用量不超过总片数；先少返工，再少用片\n"
         "5. 发现未垫高度记错时更正（`POST /feet/{id}/height-correction`），"
-        "再开单即可得到返工单\n\n"
+        "再开单即可得到返工单\n"
+        "6. 盘点某型号垫片：开盘点单（`POST /stock-counts`）→ 交第一轮散片数 → "
+        "交第二轮 → 结盘列出两轮共同实存数与账面的差额\n\n"
         "开单只生成建议，不会改动实装记录；无解时也照常留单并说明原因。"
+        "盘点期间照常登记实装，每次只开一张盘点单。"
     ),
     lifespan=lifespan,
 )
@@ -209,6 +218,144 @@ def _load_sheet(db: Session, sheet_id: int) -> dict:
     return _decorate_sheet(sheet)
 
 
+# ----------------------------------------------------------- stock counting
+
+
+def _in_use_pieces(db: Session, shim_type_id: int) -> int:
+    """Pieces of one shim type currently installed on tightened feet."""
+    feet = db.scalars(select(Foot).where(Foot.tightened.is_(True))).all()
+    return sum((foot.actual_stack or []).count(shim_type_id) for foot in feet)
+
+
+def _open_stock_count(db: Session) -> StockCount | None:
+    """The single in-progress stock count sheet, if any."""
+    return db.scalar(
+        select(StockCount)
+        .where(StockCount.status.in_(["round1", "round2"]))
+        .order_by(StockCount.id.desc())
+    )
+
+
+def _record_count_event(db: Session, kind: str, detail: str) -> None:
+    """Checkpoint the in-use pieces on the open stock count, if any.
+
+    Called after a committed tightening submission or foot deletion; the
+    caller must flush first so the in-use count reflects the operation.
+    """
+    sheet = _open_stock_count(db)
+    if sheet is None:
+        return
+    db.add(
+        StockCountEvent(
+            count_id=sheet.id,
+            round=1 if sheet.status == "round1" else 2,
+            kind=kind,
+            detail=detail,
+            in_use=_in_use_pieces(db, sheet.shim_type_id),
+        )
+    )
+
+
+def _round_candidates(
+    loose: int, start_in_use: int, events: list[StockCountEvent]
+) -> list[int]:
+    """Possible actual totals for one round.
+
+    The loose pieces were counted at some unknown moment of the round, so the
+    in-use figure at that moment may be the round-start value or the value
+    after any committed stock movement of the round.
+    """
+    checkpoints = [start_in_use, *(event.in_use for event in events)]
+    return sorted({loose + in_use for in_use in checkpoints})
+
+
+def _event_dict(event: StockCountEvent) -> dict:
+    return {
+        "id": event.id,
+        "round": event.round,
+        "kind": event.kind,
+        "detail": event.detail,
+        "in_use": event.in_use,
+        "created_at": _as_utc(event.created_at),
+    }
+
+
+def _round_dict(
+    round_no: int,
+    start_in_use: int | None,
+    loose: int | None,
+    candidates: list[int],
+    submitted_at: datetime | None,
+    events: list[StockCountEvent],
+) -> dict:
+    return {
+        "round": round_no,
+        "start_in_use": start_in_use,
+        "loose_count": loose,
+        "candidates": list(candidates or []),
+        "submitted_at": _as_utc(submitted_at) if submitted_at else None,
+        "events": [_event_dict(e) for e in events],
+    }
+
+
+def _decorate_count(sheet: StockCount) -> dict:
+    events_by_round: dict[int, list[StockCountEvent]] = {1: [], 2: []}
+    for event in sheet.events:
+        events_by_round.setdefault(event.round, []).append(event)
+    rounds = [
+        _round_dict(
+            1,
+            sheet.round1_start_in_use,
+            sheet.round1_loose,
+            sheet.round1_candidates,
+            sheet.round1_submitted_at,
+            events_by_round.get(1, []),
+        )
+    ]
+    if sheet.round2_start_in_use is not None:
+        rounds.append(
+            _round_dict(
+                2,
+                sheet.round2_start_in_use,
+                sheet.round2_loose,
+                sheet.round2_candidates,
+                sheet.round2_submitted_at,
+                events_by_round.get(2, []),
+            )
+        )
+    message = None
+    if sheet.status == "closed":
+        if sheet.result == "recount":
+            message = "两轮没有共同的实存数，请重新盘点"
+        else:
+            message = f"盘点完成：两轮共有 {len(sheet.common or [])} 个可能的实存数"
+    return {
+        "id": sheet.id,
+        "shim_type_id": sheet.shim_type_id,
+        "shim_label": sheet.shim_label,
+        "thickness_dmm": sheet.thickness_dmm,
+        "book_total": sheet.book_total,
+        "status": sheet.status,
+        "result": sheet.result,
+        "message": message,
+        "rounds": rounds,
+        "common": list(sheet.common or []),
+        "created_at": _as_utc(sheet.created_at),
+        "closed_at": _as_utc(sheet.closed_at) if sheet.closed_at else None,
+    }
+
+
+def _load_count(db: Session, count_id: int) -> dict:
+    sheet = db.scalar(
+        select(StockCount)
+        .where(StockCount.id == count_id)
+        .options(selectinload(StockCount.events))
+    )
+    if sheet is None:
+        raise HTTPException(status_code=404, detail=f"盘点单 {count_id} 不存在")
+    return _decorate_count(sheet)
+
+
 # --------------------------------------------------------------- shim types
 
 
@@ -269,8 +416,17 @@ def update_shim_type(
     tags=["垫片"],
 )
 def delete_shim_type(shim_id: int, db: Session = Depends(get_db)):
-    """删除一种垫片（其历史单据快照不受影响）。"""
+    """删除一种垫片（其历史单据快照不受影响）。盘点中的型号须先结盘。"""
     shim = _get_or_404(db, ShimType, shim_id, "垫片型号")
+    open_count = _open_stock_count(db)
+    if open_count is not None and open_count.shim_type_id == shim.id:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"垫片型号 {shim.label!r} 正在盘点（盘点单 {open_count.id}），"
+                "结盘后才能删除"
+            ),
+        )
     db.delete(shim)
     db.commit()
     return DeletedOut()
@@ -326,9 +482,12 @@ def get_foot(foot_id: int, db: Session = Depends(get_db)):
 
 @app.delete("/feet/{foot_id}", response_model=DeletedOut, tags=["板脚"])
 def delete_foot(foot_id: int, db: Session = Depends(get_db)):
-    """删除一个板脚（历史单据保留快照）。"""
+    """删除一个板脚（历史单据保留快照）；实装垫片视为归还盒中。"""
     foot = _get_or_404(db, Foot, foot_id, "板脚")
+    label = foot.label
     db.delete(foot)
+    db.flush()
+    _record_count_event(db, "foot_deleted", f"脚 {label} 被删除，实装垫片归还盒中")
     db.commit()
     return DeletedOut()
 
@@ -376,6 +535,12 @@ def record_tightening(
             actual_stack=sorted(payload.actual_stack),
         )
     )
+    db.flush()
+    if payload.tightened:
+        detail = f"脚 {foot.label} 提交实装叠法 {sorted(payload.actual_stack)}"
+    else:
+        detail = f"脚 {foot.label} 撤销紧固，垫片归还盒中"
+    _record_count_event(db, "tightening", detail)
     db.commit()
     db.refresh(foot)
     return foot
@@ -532,3 +697,140 @@ def list_sheets(
 def get_sheet(sheet_id: int, db: Session = Depends(get_db)):
     """查看一张配垫单的完整内容。"""
     return _load_sheet(db, sheet_id)
+
+
+# ------------------------------------------------------------- stock counts
+
+
+@app.post(
+    "/stock-counts",
+    response_model=StockCountOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["盘点"],
+)
+def create_stock_count(payload: StockCountCreate, db: Session = Depends(get_db)):
+    """为一个垫片型号开一张两轮盘点单。
+
+    * 同时只能有一张进行中的盘点单
+    * 开单时记下账面总片数与当前在用片数，随后开始第一轮计数
+    * 盘点期间照常登记实装；盒中散片只随实装领退变动
+    """
+    shim = _get_or_404(db, ShimType, payload.shim_type_id, "垫片型号")
+    open_count = _open_stock_count(db)
+    if open_count is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"已有进行中的盘点单 {open_count.id}（{open_count.shim_label}），"
+                "结盘后才能再开"
+            ),
+        )
+    sheet = StockCount(
+        shim_type_id=shim.id,
+        shim_label=shim.label,
+        thickness_dmm=shim.thickness_dmm,
+        book_total=shim.total_pieces,
+        status="round1",
+        round1_start_in_use=_in_use_pieces(db, shim.id),
+    )
+    db.add(sheet)
+    db.commit()
+    return _load_count(db, sheet.id)
+
+
+@app.get("/stock-counts", response_model=list[StockCountSummaryOut], tags=["盘点"])
+def list_stock_counts(
+    limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db)
+):
+    """列出盘点单（最新在前）。"""
+    return db.scalars(
+        select(StockCount).order_by(StockCount.id.desc()).limit(limit)
+    ).all()
+
+
+@app.get("/stock-counts/{count_id}", response_model=StockCountOut, tags=["盘点"])
+def get_stock_count(count_id: int, db: Session = Depends(get_db)):
+    """查看一张盘点单的完整内容（轮次、候选实存数、共同值与差额）。"""
+    return _load_count(db, count_id)
+
+
+@app.post(
+    "/stock-counts/{count_id}/rounds/{round_no}",
+    response_model=StockCountOut,
+    tags=["盘点"],
+)
+def submit_stock_count_round(
+    count_id: int,
+    payload: StockCountRoundSubmit,
+    round_no: int = Path(ge=1, le=2),
+    db: Session = Depends(get_db),
+):
+    """交一轮数到的散片数。
+
+    * 交第一轮后立即开始第二轮；交第二轮后结盘
+    * 每轮可能的实存数 = 散片数 + 轮初及本轮每笔实装变动后的在用片数
+    * 结盘时列出两轮共有的实存数及实存减账面的差额；无共同值则提示重盘
+    * 同一轮用原片数重报返回原结果；报不同片数则退回（409）
+    """
+    sheet = db.scalar(
+        select(StockCount)
+        .where(StockCount.id == count_id)
+        .options(selectinload(StockCount.events))
+    )
+    if sheet is None:
+        raise HTTPException(status_code=404, detail=f"盘点单 {count_id} 不存在")
+
+    recorded_loose = sheet.round1_loose if round_no == 1 else sheet.round2_loose
+    if recorded_loose is not None:
+        # This round was already submitted: an identical report is a retry,
+        # a different one is a conflict.
+        if recorded_loose == payload.loose_count:
+            return _decorate_count(sheet)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"第 {round_no} 轮已交数 {recorded_loose} 片，"
+                f"不能改报 {payload.loose_count} 片"
+            ),
+        )
+
+    current_round = {"round1": 1, "round2": 2}.get(sheet.status)
+    if current_round is None or round_no != current_round:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"盘点单 {sheet.id} 当前状态为 {sheet.status}，"
+                f"不能提交第 {round_no} 轮"
+            ),
+        )
+
+    now = utcnow()
+    if round_no == 1:
+        events = [e for e in sheet.events if e.round == 1]
+        sheet.round1_loose = payload.loose_count
+        sheet.round1_candidates = _round_candidates(
+            payload.loose_count, sheet.round1_start_in_use, events
+        )
+        sheet.round1_submitted_at = now
+        # The second round starts the moment the first count is handed in.
+        sheet.round2_start_in_use = _in_use_pieces(db, sheet.shim_type_id)
+        sheet.status = "round2"
+    else:
+        events = [e for e in sheet.events if e.round == 2]
+        sheet.round2_loose = payload.loose_count
+        sheet.round2_candidates = _round_candidates(
+            payload.loose_count, sheet.round2_start_in_use or 0, events
+        )
+        sheet.round2_submitted_at = now
+        common_values = sorted(
+            set(sheet.round1_candidates or []) & set(sheet.round2_candidates)
+        )
+        sheet.common = [
+            {"actual_pieces": value, "diff": value - sheet.book_total}
+            for value in common_values
+        ]
+        sheet.result = "matched" if common_values else "recount"
+        sheet.status = "closed"
+        sheet.closed_at = now
+    db.commit()
+    return _load_count(db, sheet.id)

@@ -15,7 +15,13 @@ class UtcTimestampModel(BaseModel):
 
     @model_validator(mode="after")
     def _normalise_timestamps(self):
-        for name in ("created_at", "updated_at", "recorded_at"):
+        for name in (
+            "created_at",
+            "updated_at",
+            "recorded_at",
+            "submitted_at",
+            "closed_at",
+        ):
             value = getattr(self, name, None)
             if isinstance(value, datetime) and value.tzinfo is None:
                 setattr(self, name, value.replace(tzinfo=timezone.utc))
@@ -160,3 +166,71 @@ class SheetSummaryOut(UtcTimestampModel):
 
 class DeletedOut(BaseModel):
     deleted: bool = True
+
+
+# ------------------------------------------------------------ stock counts
+
+
+class StockCountCreate(BaseModel):
+    shim_type_id: Annotated[int, Field(gt=0, description="要盘点的垫片型号 id")]
+
+
+class StockCountRoundSubmit(BaseModel):
+    loose_count: Annotated[
+        int, Field(ge=0, le=100000, description="本轮数到的盒中散片数")
+    ]
+
+
+class StockCountEventOut(UtcTimestampModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    round: int
+    kind: str = Field(description="tightening=实装提交，foot_deleted=删脚归还")
+    detail: str
+    in_use: int = Field(description="该笔操作完成后此型号的在用片数")
+    created_at: datetime
+
+
+class StockCountRoundOut(BaseModel):
+    round: int
+    start_in_use: int | None = Field(description="轮初在用片数")
+    loose_count: int | None = Field(description="本轮数到的散片数，未交数为 null")
+    candidates: list[int] = Field(
+        description="本轮可能的实存数：散片数 + 轮初及本轮每笔实装变动后的在用片数"
+    )
+    submitted_at: datetime | None
+    events: list[StockCountEventOut]
+
+
+class StockCountCommonOut(BaseModel):
+    actual_pieces: int = Field(description="两轮共有的实存数")
+    diff: int = Field(description="实存减账面（负数为少片）")
+
+
+class StockCountOut(UtcTimestampModel):
+    id: int
+    shim_type_id: int | None
+    shim_label: str
+    thickness_dmm: int
+    book_total: int = Field(description="开单时的账面总片数")
+    status: str = Field(description="round1=第一轮计数中，round2=第二轮计数中，closed=已结盘")
+    result: str | None = Field(description="matched=两轮有共同实存数，recount=需重盘")
+    message: str | None
+    rounds: list[StockCountRoundOut]
+    common: list[StockCountCommonOut]
+    created_at: datetime
+    closed_at: datetime | None
+
+
+class StockCountSummaryOut(UtcTimestampModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    shim_type_id: int | None
+    shim_label: str
+    book_total: int
+    status: str
+    result: str | None
+    created_at: datetime
+    closed_at: datetime | None

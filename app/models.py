@@ -127,3 +127,78 @@ class SheetLine(Base):
     rework: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
     sheet: Mapped[ShimSheet] = relationship(back_populates="lines")
+
+
+class StockCount(Base):
+    """A two-round stocktake sheet for one shim type.
+
+    The sheet snapshots the catalogue data at open time (``book_total`` is the
+    账面总片数) so later edits or deletion of the shim type do not rewrite a
+    stored count.  ``status`` walks ``round1`` -> ``round2`` -> ``closed``;
+    submitting round 1 starts round 2 immediately.  While a sheet is open,
+    every committed tightening submission and every foot deletion appends a
+    :class:`StockCountEvent` with the in-use pieces of the counted type right
+    after that operation, so each round can list its possible actual totals.
+    """
+
+    __tablename__ = "stock_counts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    shim_type_id: Mapped[int | None] = mapped_column(
+        ForeignKey("shim_types.id", ondelete="SET NULL"), nullable=True
+    )
+    # Snapshots taken when the sheet is opened.
+    shim_label: Mapped[str] = mapped_column(String(50), nullable=False)
+    thickness_dmm: Mapped[int] = mapped_column(Integer, nullable=False)
+    book_total: Mapped[int] = mapped_column(Integer, nullable=False)
+    # "round1" -> "round2" -> "closed"
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="round1")
+    # Set on close: "matched" (common actual totals exist) or "recount".
+    result: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    round1_start_in_use: Mapped[int] = mapped_column(Integer, nullable=False)
+    round1_loose: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    round1_candidates: Mapped[list[int]] = mapped_column(JSON, default=list)
+    round1_submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    round2_start_in_use: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    round2_loose: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    round2_candidates: Mapped[list[int]] = mapped_column(JSON, default=list)
+    round2_submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # [{"actual_pieces": n, "diff": n - book_total}] shared by both rounds.
+    common: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    events: Mapped[list["StockCountEvent"]] = relationship(
+        back_populates="count",
+        cascade="all, delete-orphan",
+        order_by="StockCountEvent.id",
+    )
+
+
+class StockCountEvent(Base):
+    """One committed stock movement while a count sheet is open.
+
+    ``in_use`` is the number of pieces of the counted shim type installed on
+    tightened feet right after this operation; undoing a tightening or
+    deleting a foot returns its pieces to the box, so those appear here too.
+    """
+
+    __tablename__ = "stock_count_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    count_id: Mapped[int] = mapped_column(
+        ForeignKey("stock_counts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    round: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    detail: Mapped[str] = mapped_column(String(200), nullable=False)
+    in_use: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    count: Mapped[StockCount] = relationship(back_populates="events")
